@@ -341,7 +341,9 @@ and the game opened it." (before WP7.42 "a step left you facing the sign", which
 the left; the planner avoids such steps where a walk of the same length does not need them:
 ``pathfind``). A walk_to, or a go_to inside one place, stopped on the way by a battle or by a trainer
 who saw the player ends with "The walk was cut short by a battle: once it is over, send the same
-walk_to again to go on." (WP7.42; never after a place's own message, which would stop it again).
+walk_to again to go on." (WP7.42; never after a place's own message, which would stop it again). A walk_to
+whose last step put the player on its tile as the battle started (an exit mat, before the press through it) is
+"Walked 6 steps to (11,20), then a battle started ...", with no such sentence (WP7.95, ``_on_target``).
 ``details['walks']`` holds, per walk, the target,
 start, kind, how it ended, the stop event, steps made and planned, replans, every plan as
 direction letters, where it ended and facing which way: for the log only.
@@ -608,7 +610,9 @@ then {"choose": "BAG"} opens the bag in one act. START then a button still stops
 When a choose's A ends the act with items left, the feedback adds one sentence: "A yes/no question came
 up after TOSS, so the action you sent after it was not run: answer it yourself." or "The screen changed
 after GROWL, so the 2 actions you sent after it were not run." (``_cut_sentence``; ``ChooseRun.cut``,
-``held``). Replays of trials logged before WP7.32 diverge at the turns whose chains were cut.
+``held``). Replays of trials logged before WP7.32 diverge at the turns whose chains were cut. An ending that
+asks for the items again ("send it again now that the battle menu is open") does so only when the first of them
+works on the screen that is open; a walk left at the battle menu is to be sent "once the battle is over" (WP7.95).
 
 Any other act a stop event ended with actions of the reply left says so too, in the same form
 (``_not_run_sentence``, ``details['not_run']``; WP7.48: Qwen 4 35B sent START then a choose and was told
@@ -744,6 +748,13 @@ four, then the others:
   a bookshelf, a PC, a machine), " Something there can be looked at: press A while facing it." (or
   "... with A from below."). Standing on an exit mat or stairs with another way to use them adds
   " You are on an exit mat: press DOWN to use it.".
+  The act's later presses can make it stale (WP7.94, item 168): a note that says to press A at its tile
+  (``A_ADVICE``: an object, a boulder, a sign, a counter, a tile to look at) is left out once an A in the
+  field facing that tile opened something, and a note on someone or something is left out when nobody
+  stands on its tile at the act's end, on the same map (an item ball taken, a person who walked off);
+  only a stairs or exit-mat sentence is kept. Qwen 4 T17252 had checked the item ball, got the Secret
+  Key, and was still told "face it and press A to check it". A person's note gives no advice, so it
+  stays while they stand there.
 - An A that did nothing: A in the field that left the player on the same tile, facing the same
   way, with nothing opened (``tilemap.facing_note``): "Nothing to interact with: the tile in front
   of you, (34,12), is a ledge." (open ground, tall grass, a blocked tile (#), water, a door, an
@@ -1082,6 +1093,8 @@ PASSED_RAN_AWAY = "ran_away"               # gBattleOutcome became B_OUTCOME_RAN
 BATTLE_STRUCT_RUN_TRIES = 0x6C
 SPRITE_CALLBACK = 0x1C                     # include/sprite.h struct Sprite.callback
 B_OUTCOME_RAN = 4                          # include/constants/battle.h
+B_OUTCOME_MON_FLED = 6                     # include/constants/battle.h
+PASSED_FLED_FIRST = "fled_first"           # WP7.93: the wild Pokémon fled before battler 0's chosen move came up
 EWRAM_RANGE = (0x02000000, 0x02040000)
 
 # A chosen move the game did not use (WP2.21). gProtectStructs[0] (include/battle.h
@@ -1979,6 +1992,7 @@ class ChooseRun:
     went_on: str | None = None   # the A stopped by the policy table, and the next choose ran anyway: its row
     held: str | None = None      # the next choose did not run because a yes/no question came up ("yes_no")
     cut: int = 0                 # items of the reply left unrun after this choose's stop event
+    cut_first: Any = None        # ... the first of them as sent (a ``Button`` or a walk), for ``_cut_sentence``
     encore: str | None = None    # FIGHT under Encore: the move it used at once; a move choose it took: that move
 
     def to_json(self) -> dict[str, Any]:
@@ -2445,6 +2459,18 @@ class Executor:
         p, br = self.profile, self.bridge
         if br.read_range(p.symbol("gBattleResults") + BATTLE_RESULTS_TURN_COUNTER, 1)[0] != self._turn_at_press:
             return              # a later turn (a locked move goes on without a menu): not this press's choice
+        if PASSED_FLED_FIRST not in self._passed \
+                and br.read_range(p.symbol("gBattleOutcome"), 1)[0] == B_OUTCOME_MON_FLED:
+            # WP7.93: HandleAction_Run (battle_main.c) of a wild foe sets the outcome with gBattlerAttacker the foe that
+            # fled; battler 0's move came after it in the turn's order when its place is later (Terra T35050: "Chose
+            # SLEEP POWDER: the battle ended: the wild Pokémon fled", the game's only text "Wild ENTEI fled!").
+            count = min(br.read_range(p.symbol("gBattlersCount"), 1)[0], 4)
+            order = list(br.read_range(p.symbol("gBattlerByTurnOrder"), 4)[:count])
+            actions = br.read_range(p.symbol("gActionsByTurnOrder"), 4)
+            foe = br.read_range(p.symbol("gBattlerAttacker"), 1)[0]
+            if 0 in order and foe in order and foe != 0 and actions[order.index(0)] == B_ACTION_USE_MOVE \
+                    and order.index(0) > order.index(foe):
+                self._passed.add(PASSED_FLED_FIRST)
         flags = br.read_range(p.symbol("gProtectStructs"), 17)
         if flags[16] & 1 and br.read_range(p.symbol("gBattlerAttacker"), 1)[0] == 0 \
                 and br.read_range(p.symbol("gBattleCommunication") + MISS_TYPE, 1)[0] == B_MSG_PROTECTED \
@@ -2967,6 +2993,7 @@ class Executor:
         note: str | None = None     # ActResult.blocked_note: what stopped the last blocked move (see "Notes on the map")
         note_tile: tuple[int, int] | None = None   # the tile that note is about
         note_from_a = False         # ... and it is what an A that did nothing met (``facing_note``)
+        block_note: tuple[str, tuple[int, int], tuple[int, int]] | None = None   # a block on someone (WP7.94)
         # The leading run of direction presses, where the act started, for walking around a block.
         lead = 0
         for b, _ in buttons:
@@ -3101,6 +3128,7 @@ class Executor:
                     stop = event        # as for presses; a choose that pressed no A says so even when last
                     if event != CHOICE_FAILED:
                         c.cut = len({r for _, r in buttons[index + 1:]})
+                        c.cut_first = next((b for b, r in buttons[index + 1:] if r != buttons[index][1]), None)
                         if c.held is None and _is_yes_no(self.menu_reading() if cleared else before.mode_state):
                             c.held = "yes_no"
                     break
@@ -3215,6 +3243,10 @@ class Executor:
                 note = self._blocked_note(button, after)
                 note_tile = _facing_tile(after)
                 note_from_a = False
+                # WP7.94 (item 168): kept to see at the act's end whether the one it names is still there
+                block_note = (note, (after.snapshot.map_group, after.snapshot.map_num), note_tile) \
+                    if note is not None and note_tile is not None \
+                    and object_at(self.bridge, self.profile, *note_tile) is not None else None
             elif button == Button.A and records[-1].spoke is None and _did_nothing_in_field(records[-1]) and \
                     (note is None or note_tile != _facing_tile(after)):
                 # An A at the tile a block was just explained for keeps that explanation.
@@ -3229,7 +3261,15 @@ class Executor:
                 # WP8.59: this A opened something, so what an earlier A met is no longer the end of it (Terra T16250
                 # found an Ultra Ball with its fifth A and was told "Nothing to interact with: ... (17,21)", and then
                 # stored the ball at (17,21)); nor is A still to be pressed to Surf (Luna T42516).
-                note = None if note_from_a else note.replace(SURF_PRESS, "")
+                if note_from_a:
+                    note = None
+                elif kind(records[-1].before.mode_state) == FIELD and note_tile == _facing_tile(after) \
+                        and _advises_a(note):
+                    # WP7.94 (item 168): the block's note said to press A there, and this A did (Qwen 4 T17252 checked
+                    # the item ball at (5,7) and got the Secret Key, and was still told to face it and press A)
+                    note = _advice_followed(note)
+                else:
+                    note = note.replace(SURF_PRESS, "")
             before = after
             if event is not None and event != BLOCKED and early is None and index < lead - 1 \
                     and _sign_read_before(records[-1], reads0):
@@ -3330,6 +3370,13 @@ class Executor:
                 auto_records = auto0_records + auto_records
                 auto["presses"] = len(auto_records)
                 auto["on"] = auto0["on"] + auto["on"]
+        if block_note is not None and note is block_note[0] \
+                and (before.snapshot.map_group, before.snapshot.map_num) == block_note[1] \
+                and object_at(self.bridge, self.profile, *block_note[2]) is None:
+            # WP7.94 (item 168): the one a block's note names is gone by the act's end (an item ball taken, someone who
+            # walked off or was taken away by a script): "is in the way" is no longer so. ``is``: the very note the
+            # block wrote, not another that came after it.
+            note = _advice_followed(note)
         seen = log.finish(before.mode_state)
         self.last_occurrences = log.occurrences()     # every box of the act, kept or not (WP8.52)
         for o in self.last_occurrences:     # frames counted from the act's start: a loaded state keeps no count
@@ -3421,8 +3468,11 @@ class Executor:
         unused = _no_effect_sentence(seen, all_records, start_facts, before, self._item_in_use)
         if unused:
             feedback += " " + unused
-        for sentence in (_menu_message_sentence(paged_records + auto_records),
-                         _ball_sentence(seen, all_records, start_facts), _stat_item_sentence(all_records)):
+        ball = _ball_sentence(seen, all_records, start_facts)
+        if ball:
+            feedback, ball = _fled_after_ball(feedback, ball)
+        for sentence in (_menu_message_sentence(paged_records + auto_records), ball, _stat_item_sentence(all_records),
+                         *_field_move_sentences(all_records)):
             if sentence:
                 feedback += " " + sentence
         watch1 = read_watch(self.bridge, self.profile)
@@ -5390,7 +5440,7 @@ _PLACE_WORDS = {
 _OUTCOME_WORDS = {
     "won": "the battle ended: you won", "lost": "the battle ended: you lost",
     "drew": "the battle ended in a draw", "ran": "you got away from the battle",
-    "caught": "the battle ended: the Pokémon was caught", "mon fled": "the battle ended: the wild Pokémon fled",
+    "caught": "the battle ended: the Pokémon was caught", "mon fled": "the battle ended: the wild {foe} fled",
     "teleported": "the battle ended: you teleported away",
     "mon teleported": "the battle ended: the wild {foe} teleported away",
     "blown away": "the battle ended: the wild {foe} blew {mine} out of the battle",
@@ -5479,6 +5529,26 @@ def _toward(here: tuple[int, int] | None, there: tuple[int, int]) -> str | None:
     return {(0, -1): "up", (0, 1): "down", (-1, 0): "left", (1, 0): "right"}.get(step)
 
 
+A_ADVICE = ("press a to check it", "press a while facing it", "talk across it")
+"""The words of a block's note (``tilemap.blocked_note``) that tell the player to press A at the tile: an object or a
+boulder ("face it and press A to check it"), a sign ("Press A while facing it to read it"), a tile that can be looked
+at ("Something there can be looked at: press A while facing it."), a counter ("talk across it"). WP7.94."""
+
+_ON_WARP = re.compile(r" You are on (?:stairs|an exit mat): press [A-Z]+ to use it\.$")
+
+
+def _advises_a(note: str | None) -> bool:
+    """``note`` tells the player to press A at the tile it is about (``A_ADVICE``)."""
+    return note is not None and any(words in note.lower() for words in A_ADVICE)
+
+
+def _advice_followed(note: str) -> str | None:
+    """What is left of a block's note once its advice was followed, or the tile no longer holds what it named: only
+    the sentence on the stairs or exit mat the player stands on, if any (WP7.94, item 168)."""
+    m = _ON_WARP.search(note)
+    return m.group(0).strip() if m else None
+
+
 def _did_nothing_in_field(r: PressRecord) -> bool:
     """The press left the player free on the same tile, facing the same way, and nothing opened."""
     b, a = r.before, r.after
@@ -5511,6 +5581,14 @@ def _battle_names(facts: Facts) -> str | None:
     if not foes:
         return None
     return ("trainer's " if facts.battle.is_trainer else "wild ") + " and ".join(foes)
+
+
+def _battle_on(facts: Facts) -> bool:
+    """gMain.inBattle was set at this reading (``debug["in_battle"]``): a battle under way, also on screens that do
+    not read as one (the evolution scene after it). A change of mode into a battle from such a reading is not a
+    battle starting (WP7.93: "Pressed A: a battle started (wild Golbat Lv 55)" on the evolution scene's yes/no)."""
+    debug = getattr(facts.mode_state, "debug", None) or {}
+    return bool(debug.get("in_battle"))
 
 
 def _battle_start_words(after: Facts) -> str:
@@ -5619,6 +5697,13 @@ def _event_of_press(r: PressRecord) -> _Seg:
             if seg.kind in ("nothing", "pressed"):
                 return seg
             return _Seg("chose", _with_switch(head, r, seg), button=r.button)
+    if r.button == Button.A and mb.detail == "battle_move_menu" and PASSED_FLED_FIRST in r.passed \
+            and r.after.mode_state.mode != BATTLE:
+        move = cursor_label(mb.text)
+        if move and move != "-":       # WP7.93: the wild Pokémon fled before the move came up
+            foe = _field_names(r.before)["foe"]
+            return _Seg("chose", f"chose {move}, but the wild {foe} fled before it was used: the battle ended",
+                        button=r.button)
     if r.button == Button.A and mb.detail == "battle_move_menu" and r.after.mode_state.mode == BATTLE:
         move = cursor_label(mb.text)
         if move and move != "-":
@@ -6187,6 +6272,10 @@ def _event_of(r: PressRecord) -> _Seg:
     if r.sign is not None:
         return _Seg("sign", f"walked into the sign at ({r.sign[0]},{r.sign[1]}) and read it", button=btn)
     if mb.mode != ma.mode:
+        if ma.mode == BATTLE and _battle_on(b):
+            # WP7.93: gMain.inBattle was already set (a screen of a battle under way, such as the evolution scene's):
+            # nothing started, so the battle's lines (stale) are not named as a new foe
+            return _Seg("open", "the battle screen came back", button=btn)
         if ma.mode == BATTLE:
             return _Seg("battle_start", _battle_start_words(a), button=btn)
         if mb.mode == BATTLE:
@@ -7144,7 +7233,7 @@ def _auto_events(auto_records: list[PressRecord]) -> list[str]:
     events = []
     for r in auto_records:
         b, a = r.before, r.after
-        if a.mode == BATTLE and b.mode != BATTLE:
+        if a.mode == BATTLE and b.mode != BATTLE and not _battle_on(b):
             events.append(_battle_start_words(a))
         if b.mode == BATTLE and a.mode != BATTLE:
             events.append(_battle_end_words(b, a, r.passed))
@@ -7209,7 +7298,7 @@ def _cut_short_sentence(walks: list[WalkRun], auto_records: list[PressRecord], e
     Tower 6F ghost, whose coord event starts the battle on every step onto (11,15)."""
     w = walks[-1] if walks else None
     if w is None or type(w) not in (WalkRun, GoRun) or w.ended != "stopped" or not w.records \
-            or w.event not in (MODE_CHANGED, DIALOG_CHANGED):
+            or w.event not in (MODE_CHANGED, DIALOG_CHANGED) or _on_target(w):
         return None
     if isinstance(w, GoRun) and w.entered is not None:
         return None
@@ -7222,6 +7311,15 @@ def _cut_short_sentence(walks: list[WalkRun], auto_records: list[PressRecord], e
         return None
     item = "go_to" if isinstance(w, GoRun) else "walk_to"
     return f"The walk was cut short by a battle: once it is over, send the same {item} again to go on."
+
+
+def _on_target(w: WalkRun) -> bool:
+    """A walk_to stopped by a battle or a dialog with the player on the tile it was sent to (WP7.95, item 173): a walk
+    to an exit mat whose last step started a battle, before the press through it. It is told as a walk to its tile, and
+    no cut-short sentence asks for it again (Qwen 4 T19344: "Walked 6 steps toward (11,20), then a battle started ...
+    The walk was cut short by a battle", with the player on the mat at (11,20))."""
+    return (type(w) in (WalkRun, ExploreRun) and w.ended == "stopped" and w.steps > 0 and w.end is not None
+            and tuple(w.end) == tuple(w.target) and w.event in (MODE_CHANGED, DIALOG_CHANGED))
 
 
 def _walk_phrase(w: WalkRun) -> str:
@@ -7376,6 +7474,8 @@ def _plain_walk_phrase(w: WalkRun) -> str:
     if w.ended == "stopped":
         if n == 0:
             return f"started to walk toward {t}{then}"
+        if _on_target(w):
+            return f"walked {steps} to {t}{then}"         # item 173
         return f"walked {of} toward {t}{then}"
     if w.ended == "blocked":
         return _walk_blocked(f"toward {t}", n, of, end)
@@ -7881,29 +7981,44 @@ def _cut_sentence(c: ChooseRun, end: Facts | None = None) -> str:
     chooses"): a yes/no question is never answered by what was sent before it was seen. ``end``: the facts the
     act ended on; the sentence says what is open then (WP7.74: "The screen changed after NO" after the foe sent
     out its next Pokémon and the battle menu came back, Terra T12264, T12288, T13082; after a field SWITCH, when
-    the Pokémon list was back, T12963, T13077, T13163)."""
+    the Pokémon list was back, T12963, T13077, T13163). It asks for the items again now only when the first of them
+    (``ChooseRun.cut_first``) can work on the screen that is open (WP7.95, item 172: Luna T68208 sent FIGHT, CUT and
+    a walk_to, Venusaur was fully paralysed, and the walk was to be sent "again now that the battle menu is open");
+    a walk left unrun at the battle menu is to be sent once the battle is over."""
     n = c.cut
     what = "the action you sent after it was" if n == 1 else f"the {n} actions you sent after it were"
     them = "it" if n == 1 else "them"
     if c.held == "yes_no":
         return f"A yes/no question came up after {c.label}, so {what} not run: answer it yourself."
+    first = getattr(c, "cut_first", None)      # None: not known, as before WP7.95
+    on_menu = first is None or isinstance(first, (Button, Choose))       # what a menu on screen takes
     ms = end.mode_state if end is not None else None
     if ms is not None and ms.idle:
-        if ms.detail == "battle_action_menu" and c.detail in ("yes_no", "battle_yes_no"):
-            return f"The battle menu was open again after {c.label}, so {what} not run: send {them} again now."
         if ms.detail == "battle_action_menu":
+            head = f"The battle menu was open again after {c.label}, so {what} not run"
+            if not on_menu:
+                return f"{head}: send {them} again once the battle is over." if isinstance(first, FIELD_ONLY) \
+                    else f"{head}."
+            if c.detail in ("yes_no", "battle_yes_no"):
+                return f"{head}: send {them} again now."
             # WP7.92 (item 158): SEND OUT after a faint, SHIFT, an item used in battle (Terra T33449, T33504)
-            return (f"The battle menu was open again after {c.label}, so {what} not run: send {them} again now that "
-                    "the battle menu is open.")
+            return f"{head}: send {them} again now that the battle menu is open."
         if ms.detail == "quantity":
             # WP7.92 (item 158): an item chosen from the Mart's list (Terra T33480 sent the amount's presses with it)
-            return (f"The quantity box was open after {c.label}, so {what} not run: send {them} again now that it "
-                    "is open.")
+            head = f"The quantity box was open after {c.label}, so {what} not run"
+            return f"{head}: send {them} again now that it is open." if first is None or isinstance(first, Button) \
+                else f"{head}."
         if kind(ms) == FIELD and ms.text is None:
-            return f"You could move again after {c.label}, so {what} not run: send {them} again now."
+            head = f"You could move again after {c.label}, so {what} not run"
+            return f"{head}." if isinstance(first, (Choose, TypeName)) else f"{head}: send {them} again now."
         if ms.detail == "party_menu" and c.detail == "party_reorder":
-            return f"The Pokémon list was back after {c.label}, so {what} not run: send {them} again now."
+            head = f"The Pokémon list was back after {c.label}, so {what} not run"
+            return f"{head}: send {them} again now." if on_menu else f"{head}."
     return f"The screen changed after {c.label}, so {what} not run."
+
+
+FIELD_ONLY = (WalkTo, GoTo, Explore, ClaimTest, Turn)
+"""The actions that work only while the player can move (``_cut_sentence``, WP7.95)."""
 
 
 def _not_run_sentence(event: str | None, item, start: Facts, at_stop: Facts, end: Facts, n: int,
@@ -8710,6 +8825,56 @@ def _menu_message_sentence(auto_records: list[PressRecord]) -> str | None:
     return "The game said: " + " ".join(f'"{s}"' for s in said)
 
 
+_ANYWHERE_OUTSIDE = "only in a town, a city or on a route, not inside a building or a cave"
+FIELD_MOVE_RULES = {
+    "STRENGTH": "STRENGTH can be used from this menu only while facing a boulder, not while surfing.",
+    "CUT": "CUT can be used from this menu on a small tree you face, or on tall grass on your level on your tile or one "
+           "of the 8 around it.",
+    "ROCK SMASH": "ROCK SMASH can be used from this menu only while facing a cracked rock.",
+    "FLASH": "FLASH can be used from this menu only in a dark place that needs it, and not again once it is in use there.",
+    "FLY": f"FLY can be used from this menu {_ANYWHERE_OUTSIDE}.",
+    "TELEPORT": f"TELEPORT can be used from this menu {_ANYWHERE_OUTSIDE}.",
+    "DIG": "DIG can be used from this menu only in a place an Escape Rope also works in.",
+    "SURF": "SURF can be used from this menu only while standing on land facing water that can be surfed (not a fast "
+            "current), not while surfing.",
+    "WATERFALL": "WATERFALL can be used from this menu only while surfing, facing a waterfall right after moving up.",
+    "SOFTBOILED": "SOFTBOILED can be used from this menu only while its user has more than a fifth of its max HP.",
+    "MILK DRINK": "MILK DRINK can be used from this menu only while its user has more than a fifth of its max HP.",
+}
+"""What the game checks before a field move chosen on the Pokémon list goes ahead, one sentence per move (WP7.94, item
+169), from pret: ``SetUpFieldMove_Strength`` (not surfing, ``OBJ_EVENT_GFX_PUSHABLE_BOULDER`` in front on the player's
+level), ``_Cut`` (``OBJ_EVENT_GFX_CUT_TREE`` in front, or a ``TILE_TERRAIN_GRASS`` metatile on the player's elevation in
+the 3x3 around the player; Ruin Valley's braille tile left unsaid), ``_RockSmash`` (``OBJ_EVENT_GFX_ROCK_SMASH_ROCK``
+in front), ``_Flash`` (``gMapHeader.cave``, the map's ``requires_flash``, and ``FLAG_SYS_FLASH_ACTIVE`` clear), ``_Fly``
+and ``_Teleport`` (``Overworld_MapTypeAllowsTeleportAndFly``: route, town, ocean route, city), ``_Dig``
+(``CanUseEscapeRopeOnCurrMap``: ``allowEscaping``), ``_Surf`` (not fast water, not surfing, facing surfable water from
+elevation 3), ``_Waterfall`` (a waterfall in front, ``IsPlayerSurfingNorth``), ``_SoftBoiled`` (HP above max/5; MILK
+DRINK shares it). SWEET SCENT's setup never refuses. The badge an HM needs is the game's own message, which says so."""
+
+FIELD_MOVE_REFUSALS = ("Can't use that here.", "There's nothing to CUT.", "No SURFING here!", "You're already SURFING.",
+                       "The current is much too fast!", "Let's enjoy cycling!", "This is in use already.",
+                       "Not enough HP")
+"""The party menu's messages when a field move's setup function says no (``sFieldMoveCursorCallbacks``' ``msgId``,
+``DisplayCantUseSurfMessage``, ``DisplayCantUseFlashMessage``; strings.c), matched at the start."""
+
+
+def _field_move_sentences(records: list[PressRecord]) -> list[str]:
+    """``FIELD_MOVE_RULES``' sentence for each field move the act chose on a Pokémon's submenu (A with the cursor on it,
+    by a button or a choose) that the game refused with one of ``FIELD_MOVE_REFUSALS``, once per move (WP7.94, item 169:
+    Luna chose STRENGTH in Victory Road 1F facing no boulder, T63406 and T63412, read only "Can't use that here." and
+    kept trying)."""
+    out: list[str] = []
+    for r in records:
+        mb, ma = r.before.mode_state, r.after.mode_state
+        if r.button != Button.A or mb.detail != "party_submenu":
+            continue
+        rule = FIELD_MOVE_RULES.get(cursor_label(mb.text) or "")
+        said = " ".join((ma.text or "").split())
+        if rule and rule not in out and said.startswith(FIELD_MOVE_REFUSALS):
+            out.append(rule)
+    return out
+
+
 STAT_ITEM_WAIT = "Task_BattleUse_StatBooster_WaitButton_ReturnToBattle"
 
 
@@ -8751,6 +8916,20 @@ def _ball_sentence(seen: Sequence[str], records: list[PressRecord], start: Facts
             if foe is not None:
                 break
     return f"The wild {foe.species} broke free." if foe is not None else "The Pokémon broke free."
+
+
+_BALL_FLED = re.compile(r"the battle ended: the wild (.+?) fled(?=[.,;]|$)")
+
+
+def _fled_after_ball(feedback: str, ball: str) -> tuple[str, str | None]:
+    """A ball that did not hold, then the wild Pokémon fled, in the order it happened (WP7.93: "Chose USE: the battle
+    ended: the wild Pokémon fled. Bag lost Ultra Ball x1. The wild Entei broke free.", Terra T34775): "Chose USE: the
+    wild Entei broke free, then fled: the battle ended. Bag lost Ultra Ball x1." The ball sentence is then not said
+    again (None); anything else leaves both as they are."""
+    m = _BALL_FLED.search(feedback)
+    if m is None or f"The wild {m.group(1)} broke free." != ball:
+        return feedback, ball
+    return feedback[:m.start()] + f"the wild {m.group(1)} broke free, then fled: the battle ended" + feedback[m.end():], None
 
 
 _STATUS_CURED = {"sleep": "{name} woke up.", "freeze": "{name} thawed out."}
